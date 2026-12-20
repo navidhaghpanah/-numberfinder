@@ -1,0 +1,29 @@
+[Unit]
+Description=NumberFinder Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# کاربر اختصاصی امن‌تر از nobody است؛ مراحل ساخت کاربر در README آمده است.
+User=numberbot
+Group=numberbot
+WorkingDirectory=/opt/numberbot
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# تنظیمات از فایل /opt/numberbot/.env توسط python-dotenv خوانده می‌شوند.
+ExecStart=/opt/numberbot/.venv/bin/python /opt/numberbot/bot.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# Hardening (مسیر پروژه برای نوشتن bot.db و ایندکس قابل نوشتن باقی می‌ماند)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/opt/numberbot
+
+[Install]
+WantedBy=multi-user.target
