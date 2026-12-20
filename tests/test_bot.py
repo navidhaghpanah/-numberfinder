@@ -19,7 +19,7 @@ def test_create_bot_requires_token(isolated_cfg):
     isolated_cfg.bot_token = ""
     with pytest.raises(RuntimeError):
         bot.create_bot()
-    b = bot.create_bot("123456789:AAExampleToken_1234567890-abcdefgh")
+    b = bot.create_bot("123456789:dummy_test_token_not_a_secret")
     asyncio.run(b.session.close())
 
 
