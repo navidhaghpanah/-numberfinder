@@ -1,0 +1,6 @@
+# aiogram <3.25 keeps pydantic <2.13, which imports cleanly on Python 3.11.2+
+aiogram>=3.13,<3.25
+telethon>=1.36,<2
+phonenumbers>=8.13.40,<10
+python-dotenv>=1.0,<2
+openpyxl>=3.1,<4

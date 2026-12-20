@@ -1,0 +1,49 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Telegram user sessions (equivalent to account passwords)
+*.session
+*.session-journal
+*.session.lock
+
+# Databases, runtime indexes and WAL/SHM files
+*.db
+*.db-*
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+localindex.db*
+bot.db*
+
+# Local user datasets — never commit real datasets to this public repo
+data/*
+!data/.gitkeep
+*.part
+
+# Clearly synthetic demo fixtures (safe to track; real DBs stay ignored)
+!examples/sample_data/*.db
+
+# Python tooling
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+build/
+dist/
+*.egg-info/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
