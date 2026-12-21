@@ -1595,6 +1595,30 @@ def status() -> dict[str, Any]:
     return info
 
 
+def indexed_counts() -> tuple[int, int]:
+    """Return (total_rows, indexed_files) from the index quickly without scanning DB_DIR."""
+    index_path = config.get_config().db_index_path()
+    if not index_path.exists():
+        return (0, 0)
+    conn = None
+    try:
+        uri = index_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        row = conn.execute("SELECT COUNT(*) FROM records").fetchone()
+        frow = conn.execute("SELECT COUNT(*) FROM files").fetchone()
+        total_rows = int(row[0]) if row else 0
+        total_files = int(frow[0]) if frow else 0
+        return (total_rows, total_files)
+    except (sqlite3.Error, OSError):
+        return (0, 0)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
 def list_sources() -> dict[str, Path]:
     """Mapping of relative source file path -> full Path for supported files."""
     return dict(_scan_sources())

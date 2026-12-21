@@ -302,6 +302,17 @@ def _format_result_items(results: list[dict[str, Any]], *, max_items: int = 5) -
 def format_search_results(results: list[dict[str, Any]], query: str) -> str:
     title = f"🔎 نتایج جستجو برای «{_h(_short(query, 60))}»"
     if not results:
+        try:
+            total_rows, _ = dbsearch.indexed_counts()
+        except Exception:
+            total_rows = 0
+        if total_rows == 0:
+            return (
+                f"{title}\n\n"
+                "در دیتابیس محلی نتیجه‌ای پیدا نشد؛ زیرا ایندکس محلی فعلاً خالی است (0 ردیف داده).\n"
+                "فایل‌های داده (.csv, .txt, .xlsx...) یا آرشیوها (.zip, .rar, .7z) باید در پوشهٔ دادهٔ ربات باشند "
+                "تا ادمین با دستور /rebuild آن‌ها را استخراج و ایندکس کند."
+            )
         return (
             f"{title}\n\n"
             "در دیتابیس محلی نتیجه‌ای پیدا نشد.\n"
@@ -416,7 +427,22 @@ async def full_report(phone: str) -> dict[str, Any]:
     if db_res:
         lines.extend(_format_result_items(db_res, max_items=config.get_config().search_limit))
     else:
-        lines.append("موردی در فایل‌های دیتابیس محلی پیدا نشد (یا ایندکس خالی است).")
+        try:
+            total_rows, files_count = await asyncio.to_thread(dbsearch.indexed_counts)
+        except Exception:
+            total_rows, files_count = 0, 0
+        if total_rows == 0:
+            logger.warning("Local DB search index is empty (0 rows indexed) while answering a phone query.")
+            lines.append(
+                "دیتابیس محلی هنوز خالی است (0 ردیف داده در ایندکس نیست)، بنابراین هنوز در فایلی جستجو نشده است.\n"
+                "آرشیوهای .zip / .rar / .7z یا فایل‌های .csv / .txt / .xlsx باید در پوشهٔ دادهٔ ربات قرار بگیرند "
+                "و سپس ادمین دستور /rebuild را بزند تا استخراج و ایندکس شوند.\n"
+                "ادمین می‌تواند مسیر دقیق پوشهٔ داده و وضعیت فایل‌ها را با دستور /dbstatus ببیند."
+            )
+        else:
+            lines.append(
+                f"این شماره در دیتابیس محلی پیدا نشد (در {total_rows:,} ردیف از {files_count} فایل جستجو شد)."
+            )
 
     tg_block, contact = _tg_lines(tg_res)
     lines.append("")
