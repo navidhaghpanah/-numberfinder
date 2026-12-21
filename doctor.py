@@ -48,7 +48,7 @@ def main() -> int:
         print("❌", msg)
         problems.append(msg)
 
-    for mod in ("aiogram", "telethon", "phonenumbers", "dotenv", "openpyxl", "aiohttp"):
+    for mod in ("aiogram", "telethon", "phonenumbers", "dotenv", "openpyxl", "aiohttp", "py7zr", "pyzipper", "rarfile", "zstandard"):
         try:
             __import__(mod)
             print(f"✅ بستهٔ وابسته: {mod}")
@@ -93,6 +93,20 @@ def main() -> int:
     data_dir = cfg.db_dir_path()
     data_dir.mkdir(parents=True, exist_ok=True)
     print(f"✅ پوشهٔ دیتا آماده است: {data_dir}")
+
+    import shutil as _shutil
+
+    import extract_data as _ex
+
+    arc_count = len(_ex.find_archives(data_dir))
+    tools_found = [t for t in ("unrar", "unar", "7z", "7zz", "bsdtar") if _shutil.which(t)]
+    state_txt = "فعال" if getattr(cfg, "auto_extract", True) else "غیرفعال"
+    print(f"ℹ️ استخراج خودکار آرشیوها (AUTO_EXTRACT): {state_txt} — آرشیوهای موجود داخل پوشهٔ داده: {arc_count}")
+    if tools_found:
+        print("✅ ابزار استخراج سیستمی برای rar/zip/7z پیدا شد:", ", ".join(tools_found))
+    else:
+        print("ℹ️ برای .zip و .7z و .tar.* نیاز به ابزار سیستمی نیست؛ برای .rar اگر ندارید install.sh یا apt install unrar را اجرا کنید.")
+    print("ℹ️ فرمت‌های فشردهٔ پشتیبانی‌شده: .zip, .rar (.part1.rar), .7z, .tar, .tar.gz/.tgz, .tar.bz2, .tar.xz, .tar.zst, .gz, .bz2, .xz, .zst")
 
     print("\n── تنظیمات اجرای تلگرام ──")
     if cfg.bot_token:

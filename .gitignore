@@ -24,6 +24,23 @@ data/*
 !data/.gitkeep
 *.part
 
+# Compressed archives and extractor state (never upload datasets/archives to GitHub!)
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.*
+*.tgz
+*.tbz2
+*.txz
+*.tzst
+*.gz
+*.bz2
+*.xz
+*.zst
+.extract_state.json
+.extract_tmp/
+
 # Clearly synthetic demo fixtures (safe to track; real DBs stay ignored)
 !examples/sample_data/*.db
 

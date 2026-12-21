@@ -25,6 +25,7 @@ from aiogram.types import BotCommand, Message
 import config
 import database
 import dbsearch
+import extract_data
 import lookup
 import phoneinfo
 
@@ -702,6 +703,7 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
             loop.call_soon_threadsafe(_schedule)
 
         try:
+            ex_sum = await asyncio.to_thread(_run_auto_extract, on_progress)
             try:
                 summary = await asyncio.to_thread(
                     dbsearch.rebuild, full=full, progress=on_progress
@@ -723,6 +725,11 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
                 f"• کل ردیف‌های داخل ایندکس: <b>{total_rows_fa}</b>",
                 f"• فایل‌های ایندکس‌شده در این اجرا: {summary.get('files_indexed', 0)}",
                 f"• فایل‌های بدون تغییر (رد شده): {summary.get('files_skipped', 0)}",
+                *(
+                    [f"• آرشیوهای استخراج‌شده در این اجرا: {ex_sum.get('extracted', 0)}"]
+                    if ex_sum and ex_sum.get("extracted")
+                    else []
+                ),
                 f"• فایل‌های حذف‌شده (پاک‌شده از ایندکس): {summary.get('files_removed', 0)}",
                 f"• زمان اجرا: {summary.get('duration', 0)} ثانیه",
             ]
@@ -804,6 +811,27 @@ def create_bot(token: str | None = None) -> Bot:
     return Bot(token=tok, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
 
+def _run_auto_extract(progress=None) -> dict | None:
+    """Extract new/changed archives in DB_DIR into DB_DIR when AUTO_EXTRACT is on."""
+    cfg = config.get_config()
+    if not getattr(cfg, "auto_extract", False):
+        return None
+    try:
+        ex = extract_data.extract_all(progress=progress)
+        if ex.get("extracted") or ex.get("failed"):
+            logger.info(
+                "استخراج آرشیوها در %s: %s آرشیو استخراج شد (%s فایل)، %s خطا/نیاز به رمز.",
+                ex.get("data_dir"),
+                ex.get("extracted", 0),
+                ex.get("files_extracted", 0),
+                ex.get("failed", 0),
+            )
+        return ex
+    except Exception as exc:
+        logger.warning("استخراج خودکار آرشیوها خطا داد (ادامه با ایندکس): %s", exc)
+        return None
+
+
 async def _startup_tasks(bot: Bot) -> None:
     try:
         await bot.set_my_commands(BOT_COMMANDS)
@@ -811,8 +839,9 @@ async def _startup_tasks(bot: Bot) -> None:
         logger.warning("ثبت لیست دستورات در تلگرام انجام نشد (ادامه می‌دهیم): %s", type(exc).__name__)
 
     database.init_db()
-    logger.info("در حال به‌روزرسانی ایندکس دیتابیس محلی از روی %s ...", config.get_config().db_dir)
+    logger.info("در حال بررسی آرشیوهای داخل %s و به‌روزرسانی ایندکس دیتابیس محلی ...", config.get_config().db_dir)
     try:
+        await asyncio.to_thread(_run_auto_extract)
         summary = await asyncio.to_thread(dbsearch.rebuild, full=False)
         logger.info(
             "ایندکس آماده است: %s ردیف (%s فایل به‌روز، %s بدون تغییر).",
