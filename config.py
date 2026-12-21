@@ -7,6 +7,7 @@ import it safely.  Sensitive values are never printed by this module.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -48,6 +49,20 @@ def _bool_env(name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on", "بله"}
+
+
+def _passwords_env() -> list[str]:
+    """Read ARCHIVE_PASSWORD (single, may contain commas) and ARCHIVE_PASSWORDS (list)."""
+    out: list[str] = []
+    single = os.getenv("ARCHIVE_PASSWORD", "").strip()
+    if single:
+        out.append(single)
+    multi = os.getenv("ARCHIVE_PASSWORDS", "")
+    for part in re.split(r"[,;\n]", multi):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
 
 
 def _ids_env(name: str) -> set[int]:
@@ -95,6 +110,9 @@ class Config:
     web_max_upload_mb: int = 200
     web_allow_framing: bool = False
 
+    auto_extract: bool = True
+    archive_passwords: list[str] = field(default_factory=list)
+
     @classmethod
     def from_env(
         cls,
@@ -131,6 +149,8 @@ class Config:
             web_token=os.getenv("WEB_TOKEN", "").strip(),
             web_max_upload_mb=max(1, _int_env("WEB_MAX_UPLOAD_MB", 200)),
             web_allow_framing=_bool_env("WEB_ALLOW_FRAMING", False),
+            auto_extract=_bool_env("AUTO_EXTRACT", True),
+            archive_passwords=_passwords_env(),
         )
 
     def session_base(self) -> Path:

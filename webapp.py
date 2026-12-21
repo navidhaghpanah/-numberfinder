@@ -30,6 +30,7 @@ from aiohttp import web
 
 import config
 import dbsearch
+import extract_data
 import phoneinfo
 
 logger = logging.getLogger(__name__)
@@ -296,6 +297,17 @@ def _start_rebuild(app: web.Application, full: bool = False) -> bool:
 
     async def _runner() -> None:
         try:
+            if getattr(config.get_config(), "auto_extract", False):
+                try:
+                    ex_sum = await asyncio.to_thread(
+                        extract_data.extract_all, progress=_progress
+                    )
+                    if ex_sum.get("extracted"):
+                        _progress(
+                            f"{ex_sum.get('extracted')} آرشیو ({ex_sum.get('files_extracted', 0)} فایل) استخراج شد؛ در حال ایندکس..."
+                        )
+                except Exception as exc:
+                    logger.warning("Web auto-extract failed (continuing): %s", exc)
             summary = await asyncio.to_thread(
                 dbsearch.rebuild, full=full, progress=_progress
             )
@@ -437,11 +449,11 @@ async def _dashboard(request: web.Request) -> web.Response:
   <h2>📤 آپلود فایل دیتابیس به پوشه data</h2>
   <form method="post" action="/upload" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{csrf}">
-    <p><input type="file" name="files" multiple required accept=".csv,.tsv,.txt,.jsonl,.ndjson,.xlsx,.db,.sqlite,.sqlite3"></p>
-    <label class="small"><input type="checkbox" name="auto_rebuild" value="1" checked> بلافاصله بعد از آپلود، ایندکس را به‌روز کن</label>
+    <p><input type="file" name="files" multiple required accept=".csv,.tsv,.txt,.jsonl,.ndjson,.xlsx,.db,.sqlite,.sqlite3,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.xz,.zst"></p>
+    <label class="small"><input type="checkbox" name="auto_rebuild" value="1" checked> بلافاصله بعد از آپلود، استخراج (اگر فشرده باشد) و به‌روزرسانی ایندکس انجام شود</label>
     <p><button type="submit">آپلود فایل</button></p>
   </form>
-  <p class="small muted">فرمت‌ها: CSV، TSV، TXT، JSONL، XLSX و SQLite (.db/.sqlite/.sqlite3) با یا بدون سطر سرستون. حداکثر حجم هر فایل: {config.get_config().web_max_upload_mb} مگابایت. فرمت قدیمی .xls پشتیبانی نمی‌شود.</p>
+  <p class="small muted">فرمت‌ها: CSV، TSV، TXT، JSONL، XLSX و SQLite (.db/.sqlite/.sqlite3) — و همچنین آرشیوهای ZIP و RAR و 7Z و tar.* (فایل‌های فشرده در همین پوشه استخراج می‌شوند و برای آرشیوهای رمزدار رمز در <code>ARCHIVE_PASSWORD</code> بگذارید). حداکثر حجم هر فایل: {config.get_config().web_max_upload_mb} مگابایت. فرمت قدیمی .xls پشتیبانی نمی‌شود.</p>
   <p class="small" style="color:#b42318"><b>هشدار:</b> این پنل را روی داده‌های واقعی و حساس بدون رمز قوی و دسترسی خصوصی به اینترنت باز نکنید.</p>
 </div>
 
@@ -493,7 +505,6 @@ async def _upload_post(request: web.Request) -> web.Response:
         # Basename only — strips Windows and POSIX directory paths.
         base = raw_name.replace("\\", "/").split("/")[-1].lstrip(".").strip()
         base = base[:150]
-        ext = Path(base).suffix.lower()
         dest = (data_dir / base).resolve() if base else data_dir
         inside_data = data_dir in dest.parents
 
@@ -501,7 +512,7 @@ async def _upload_post(request: web.Request) -> web.Response:
             not base
             or base.startswith(".")
             or not inside_data
-            or ext not in dbsearch.SUPPORTED_EXTENSIONS
+            or not extract_data.is_supported_upload_name(base)
             or dest in forbidden_paths
         ):
             shown = Path(raw_name).name[:40] or "(بدون نام)"
@@ -726,7 +737,12 @@ def main() -> None:
     data_dir = cfg.db_dir_path()
     data_dir.mkdir(parents=True, exist_ok=True)
     if not args.no_index:
-        print("در حال بررسی/ساخت ایندکس دیتابیس محلی...", flush=True)
+        print("در حال بررسی آرشیوها و ساخت ایندکس دیتابیس محلی...", flush=True)
+        if getattr(cfg, "auto_extract", False):
+            try:
+                extract_data.extract_all(progress=lambda m: print(m, flush=True))
+            except Exception as exc:
+                logger.warning("Auto-extract at startup failed: %s", exc)
         summary = dbsearch.rebuild(full=False)
         print(
             f"ایندکس آماده است: {summary.get('total_rows', 0)} ردیف "
