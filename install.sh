@@ -27,6 +27,7 @@ REPO_TARBALL="${REPO_TARBALL:-https://codeload.github.com/navidhaghpanah/-number
 REPO_ARCHIVE_URL="https://github.com/navidhaghpanah/-numberfinder/archive/refs/heads/${REPO_BRANCH}.tar.gz"
 START_BOT="${START_BOT:-1}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
+VENV_TIMEOUT_SECS="${NF_VENV_TIMEOUT_SECS:-15}"
 
 WANT_SERVICE=0
 TARGET_DIR_ARG=""
@@ -97,46 +98,70 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/de
   SUDO=(sudo -n)
 fi
 
+HAS_TIMEOUT_K=0
+if command -v timeout >/dev/null 2>&1 && timeout -k 1 1 true >/dev/null 2>&1; then
+  HAS_TIMEOUT_K=1
+fi
+
+# Run a real command (not a bash function) with a hard time limit. Never hangs forever.
 run_timeout() {
+  local secs="$1"
+  shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$1" "${@:2}"
+    if [ "$HAS_TIMEOUT_K" -eq 1 ]; then
+      # -k 2 sends SIGKILL 2s after SIGTERM so stuck processes are killed reliably.
+      timeout -k 2 "$secs" "$@"
+    else
+      timeout "$secs" "$@"
+    fi
   else
-    "${@:2}"
+    python3 -c 'import os, signal, subprocess, sys
+secs = float(sys.argv[1])
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    sys.exit(124)' "$secs" "$@"
   fi
 }
 
-pkg_run() {
-  if [ "${#SUDO[@]}" -gt 0 ]; then
-    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive "$@"
-  else
-    env DEBIAN_FRONTEND=noninteractive "$@"
-  fi
-}
+# Prefix for apt commands: works as external args to `timeout` (bash functions do not!).
+APT_PREFIX=()
+if [ "${#SUDO[@]}" -gt 0 ]; then
+  APT_PREFIX=(sudo -n)
+fi
+APT_ENV=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none APT_LISTBUGS_FRONTEND=none)
+APT_OPTS=(-y --no-install-recommends -o DPkg::Lock::Timeout=15)
 
 printf '\n%s\n' "[1/5] Checking system tools and Python packages..."
 if [ "$(id -u)" -eq 0 ] || [ "${#SUDO[@]}" -gt 0 ]; then
   if command -v apt-get >/dev/null 2>&1; then
-    run_timeout 180 pkg_run apt-get update -y >/dev/null 2>&1 || printf '%s\n' "  WARN: apt-get update did not succeed (continuing)."
-    run_timeout 180 pkg_run apt-get install -y --no-install-recommends python3 python3-venv python3-pip curl ca-certificates tar gzip bzip2 xz-utils >/dev/null 2>&1 || \
-      run_timeout 120 pkg_run apt-get install -y python3 python3-pip curl ca-certificates tar >/dev/null 2>&1 || \
-      printf '%s\n' "  WARN: Some Python system packages could not be installed via apt."
-    pkg_run apt-get install -y unzip libarchive-tools >/dev/null 2>&1 || true
-    pkg_run apt-get install -y unrar >/dev/null 2>&1 || pkg_run apt-get install -y unar >/dev/null 2>&1 || true
-    pkg_run apt-get install -y p7zip-full >/dev/null 2>&1 || pkg_run apt-get install -y 7zip >/dev/null 2>&1 || pkg_run apt-get install -y p7zip >/dev/null 2>&1 || true
+    printf '%s\n' "  Trying apt-get (bounded to 45s max; skips apt completely if mirrors are unreachable)..."
+    APT_OK=1
+    if ! run_timeout 45 "${APT_PREFIX[@]}" "${APT_ENV[@]}" apt-get -o DPkg::Lock::Timeout=15 update </dev/null >/dev/null 2>&1; then
+      printf '%s\n' "  WARN: apt-get update did not succeed - skipping remaining apt installs (continuing)."
+      APT_OK=0
+    fi
+    if [ "$APT_OK" -eq 1 ]; then
+      if ! run_timeout 60 "${APT_PREFIX[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" install python3 python3-venv python3-pip curl ca-certificates tar gzip bzip2 xz-utils </dev/null >/dev/null 2>&1; then
+        printf '%s\n' "  WARN: Python system packages could not be installed via apt (continuing with local setup)."
+        APT_OK=0
+      fi
+    fi
+    if [ "$APT_OK" -eq 1 ]; then
+      run_timeout 30 "${APT_PREFIX[@]}" "${APT_ENV[@]}" apt-get "${APT_OPTS[@]}" install unzip libarchive-tools unrar p7zip-full </dev/null >/dev/null 2>&1 || true
+    fi
   elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     PM="yum"
     if command -v dnf >/dev/null 2>&1; then PM="dnf"; fi
-    if [ "${#SUDO[@]}" -gt 0 ]; then
-      run_timeout 180 "${SUDO[@]}" "$PM" install -y python3 python3-pip curl tar xz bzip2 gzip unzip p7zip p7zip-plugins unrar >/dev/null 2>&1 || true
-    else
-      run_timeout 180 "$PM" install -y python3 python3-pip curl tar xz bzip2 gzip unzip p7zip p7zip-plugins unrar >/dev/null 2>&1 || true
-    fi
+    run_timeout 60 "${APT_PREFIX[@]}" "${APT_ENV[@]}" "$PM" install -y python3 python3-pip python3-devel tar xz bzip2 gzip unzip </dev/null >/dev/null 2>&1 || \
+      printf '%s\n' "  WARN: Package manager install failed (continuing)."
   elif command -v apk >/dev/null 2>&1; then
-    if [ "${#SUDO[@]}" -gt 0 ]; then
-      run_timeout 120 "${SUDO[@]}" apk add python3 py3-pip tar xz bzip2 gzip curl unzip p7zip unrar >/dev/null 2>&1 || true
-    else
-      run_timeout 120 apk add python3 py3-pip tar xz bzip2 gzip curl unzip p7zip unrar >/dev/null 2>&1 || true
-    fi
+    run_timeout 60 "${APT_PREFIX[@]}" "${APT_ENV[@]}" apk add python3 py3-pip tar xz bzip2 gzip curl unzip </dev/null >/dev/null 2>&1 || true
   fi
 else
   printf '%s\n' "  INFO: Running as non-root without passwordless sudo; will install portable tools locally (no root needed)."
@@ -149,7 +174,7 @@ fi
 
 # Check via /proc/self/mountinfo whether this path lives on a "noexec" mount.
 is_noexec_mount() {
-  python3 - "$1" <<'PYEOF'
+  run_timeout 5 python3 - "$1" <<'PYEOF'
 import os
 import sys
 
@@ -172,38 +197,121 @@ sys.exit(0 if "noexec" in opts.split(",") else 1)
 PYEOF
 }
 
-# Clean leftover broken .venv from a previous failed attempt (only our .venv dir).
+# Clean leftover broken .venv from a previous failed attempt (bounded so slow FS cannot stall us).
 BROKEN_VENV="$DATA_DIR/.numberfinder/.venv"
-if [ -d "$BROKEN_VENV" ] && ! "$BROKEN_VENV/bin/python" -c "import sys" >/dev/null 2>&1; then
-  rm -rf "$BROKEN_VENV" 2>/dev/null || true
+if [ -d "$BROKEN_VENV" ] && ! run_timeout 3 "$BROKEN_VENV/bin/python" -c "import sys" >/dev/null 2>&1; then
+  printf '  Cleaning up broken leftover virtual environment from a previous run...\n'
+  run_timeout 15 rm -rf "$BROKEN_VENV" >/dev/null 2>&1 || true
 fi
 
-# Try to create a working Python venv inside a candidate dir.
-# Reuses an already-working venv. Tries normal, --copies, and --without-pip variants.
+# Check that a directory can BOTH execute .venv/bin/python AND load .so extensions placed in it.
+# Uses --without-pip (very fast, no ensurepip subprocesses) and hard timeouts on every step.
+# Never runs long tasks silently on slow/FUSE/noexec filesystems.
 try_make_venv() {
   local target="$1"
   if is_noexec_mount "$target"; then
-    # On a noexec mount both executing python and loading .so modules fail.
+    printf '    Mount is marked noexec - skipping immediately.\n'
     return 1
   fi
-  if ! mkdir -p "$target" 2>/dev/null; then
+  if ! run_timeout 5 mkdir -p "$target" </dev/null >/dev/null 2>&1; then
     return 1
   fi
-  if [ -e "$target/.venv/bin/python" ] && "$target/.venv/bin/python" -c "import sys" >/dev/null 2>&1; then
+  if [ ! -w "$target" ]; then
+    return 1
+  fi
+
+  # Reuse an existing .venv only if both its python and a .so stored inside $target run.
+  if [ -e "$target/.venv/bin/python" ] && probe_venv_python "$target/.venv" "$target"; then
     return 0
   fi
 
-  local venv_flags
-  for venv_flags in "" "--copies" "--without-pip" "--copies --without-pip"; do
-    rm -rf "$target/.venv" 2>/dev/null || true
-    if python3 -m venv $venv_flags "$target/.venv" >/dev/null 2>&1 && \
-       "$target/.venv/bin/python" -c "import sys" >/dev/null 2>&1; then
-      return 0
+  local vflags attempt=0
+  for vflags in "--without-pip" "--copies --without-pip"; do
+    attempt=$((attempt + 1))
+    printf '    Creating Python environment (attempt %d, max %ss)...\n' "$attempt" "$VENV_TIMEOUT_SECS"
+    if ! run_timeout 15 rm -rf "$target/.venv" </dev/null >/dev/null 2>&1; then
+      printf '    Old .venv could not be removed quickly (slow filesystem) - trying fresh path.\n'
+      return 1
+    fi
+    if run_timeout "$VENV_TIMEOUT_SECS" python3 -m venv $vflags "$target/.venv" </dev/null >/dev/null 2>&1; then
+      if probe_venv_python "$target/.venv" "$target"; then
+        return 0
+      fi
     fi
   done
 
-  rm -rf "$target/.venv" 2>/dev/null || true
+  run_timeout 10 rm -rf "$target/.venv" </dev/null >/dev/null 2>&1 || true
   return 1
+}
+
+probe_venv_python() {
+  local venv_path="$1"
+  local pybin="$venv_path/bin/python"
+  run_timeout 15 python3 - "$pybin" "$venv_path" <<'PYEOF'
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+
+pybin, venv_dir = sys.argv[1], sys.argv[2]
+try:
+    r = subprocess.run(
+        [pybin, "-c", "import sys, ssl, sqlite3"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+    if r.returncode != 0:
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+
+# Copy a tiny standard-library .so module into the candidate dir and load it from there via PYTHONPATH.
+# (Note: .venv/bin/python is often a symlink to /usr/bin/python3 which CAN run on a noexec mount,
+# while .so libraries inside .venv/site-packages on that mount still fail to load!)
+stdlib_dir = pathlib.Path(sysconfig.get_path("stdlib")) / "lib-dynload"
+suf = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+cands = sorted(stdlib_dir.glob("*" + suf)) or sorted(stdlib_dir.glob("*.so"))
+if not cands:
+    sys.exit(0)
+
+chosen = cands[0]
+for name in ("_csv", "_json", "_contextvars"):
+    match = [c for c in cands if c.name.split(".")[0] == name]
+    if match:
+        chosen = match[0]
+        break
+
+so_file = chosen
+mod_name = so_file.name.split(".")[0]
+tmp_probe = tempfile.mkdtemp(prefix=".so_probe_", dir=venv_dir)
+try:
+    shutil.copy2(so_file, os.path.join(tmp_probe, so_file.name))
+    env = dict(os.environ, PYTHONPATH=tmp_probe)
+    code = (
+        "import importlib.util as u, sys\n"
+        f"m = u.find_spec({mod_name!r})\n"
+        "assert m and m.origin and m.origin.startswith(sys.argv[1]), (m.origin if m else None)\n"
+        f"__import__({mod_name!r})\n"
+    )
+    r2 = subprocess.run(
+        [pybin, "-c", code, tmp_probe],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+    sys.exit(0 if r2.returncode == 0 else 1)
+except Exception:
+    sys.exit(1)
+finally:
+    shutil.rmtree(tmp_probe, ignore_errors=True)
+PYEOF
 }
 
 CANDIDATES=()
@@ -211,13 +319,13 @@ if [ -n "$CODE_DIR_ARG" ]; then
   CANDIDATES+=("$CODE_DIR_ARG")
 else
   CANDIDATES+=("$DATA_DIR/.numberfinder")
+  if [ "$(id -u)" -eq 0 ] || [ "${#SUDO[@]}" -gt 0 ]; then
+    CANDIDATES+=("/opt/numberfinder")
+  fi
   if [ -n "${HOME:-}" ]; then
     CANDIDATES+=("$HOME/.local/share/numberfinder")
   fi
   CANDIDATES+=("/var/tmp/numberfinder-${UID:-$(id -u)}" "/tmp/numberfinder-${UID:-$(id -u)}")
-  if [ "$(id -u)" -eq 0 ] || [ "${#SUDO[@]}" -gt 0 ]; then
-    CANDIDATES+=("/opt/numberfinder")
-  fi
 fi
 
 CODE_DIR=""
@@ -225,13 +333,23 @@ for cand in "${CANDIDATES[@]}"; do
   if [ -z "$cand" ]; then
     continue
   fi
+  # Make /opt/numberfinder owned by current user when we have non-interactive sudo/root.
+  case "$cand" in
+    /opt/*)
+      if [ ! -w "$cand" ] && [ "${#SUDO[@]}" -gt 0 ]; then
+        run_timeout 5 "${SUDO[@]}" mkdir -p "$cand" >/dev/null 2>&1 || true
+        run_timeout 5 "${SUDO[@]}" chown -R "$(id -u):$(id -g)" "$cand" >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
   printf '  Testing program location: %s ...\n' "$cand"
   if try_make_venv "$cand"; then
     CODE_DIR="$(cd "$cand" && pwd -P)"
+    printf '  OK: Python can run here (%s).\n' "$CODE_DIR"
     break
   else
-    printf '  Cannot run Python in %s (noexec or restricted filesystem - skipping).\n' "$cand"
-    rmdir "$cand" 2>/dev/null || true
+    printf '  Cannot run Python in %s (noexec/restricted filesystem - skipping).\n' "$cand"
+    run_timeout 5 rmdir "$cand" >/dev/null 2>&1 || true
   fi
 done
 
@@ -284,32 +402,45 @@ if [ "$DL_OK" -ne 1 ]; then
   fi
 fi
 
-# Make sure `pip` works inside .venv even when created with --without-pip.
+# Make sure `pip` works inside .venv even when `python3-venv` / `ensurepip` is missing (apt failed).
+printf '%s\n' "  Checking pip in virtual environment..."
+run_timeout 30 "$VENV_PY" -m ensurepip --upgrade </dev/null >/dev/null 2>&1 || true
+
+PIP_BOOTSTRAP_TRIED=0
 venv_pip() {
-  if "$VENV_PY" -m pip --version >/dev/null 2>&1; then
-    "$VENV_PY" -m pip "$@"
+  if run_timeout 15 "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+    run_timeout 600 "$VENV_PY" -m pip "$@" --timeout 30 --retries 2 --progress-bar off </dev/null
     return $?
   fi
   local sys_pip_dir
-  sys_pip_dir="$(python3 -c "import os, pip; print(os.path.dirname(os.path.abspath(pip.__file__)))" 2>/dev/null || true)"
-  if [ -n "$sys_pip_dir" ] && [ -d "$sys_pip_dir" ]; then
-    PYTHONPATH="$sys_pip_dir${PYTHONPATH:+:$PYTHONPATH}" "$VENV_PY" -m pip "$@"
+  sys_pip_dir="$(run_timeout 10 python3 -c "import os, pip; print(os.path.dirname(os.path.dirname(os.path.abspath(pip.__file__))))" 2>/dev/null || true)"
+  if [ -n "$sys_pip_dir" ] && [ -d "$sys_pip_dir" ] && \
+     run_timeout 10 env "PYTHONPATH=$sys_pip_dir" "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+    run_timeout 600 env "PYTHONPATH=$sys_pip_dir${PYTHONPATH:+:$PYTHONPATH}" "$VENV_PY" -m pip "$@" --timeout 30 --retries 2 --progress-bar off </dev/null
     return $?
   fi
-  # Last resort: download official get-pip.py into CODE_DIR (not /tmp) and run it.
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 15 --max-time 90 https://bootstrap.pypa.io/get-pip.py -o "$CODE_DIR/get-pip.py" 2>/dev/null || true
-    if [ -f "$CODE_DIR/get-pip.py" ]; then
-      "$VENV_PY" "$CODE_DIR/get-pip.py" >/dev/null 2>&1 || true
-      rm -f "$CODE_DIR/get-pip.py" 2>/dev/null || true
+  # No ensurepip and no system pip: bootstrap pip from official get-pip.py (once).
+  if [ "$PIP_BOOTSTRAP_TRIED" -eq 0 ]; then
+    PIP_BOOTSTRAP_TRIED=1
+    printf '%s\n' "  System pip is missing too - downloading official get-pip.py (HTTPS, max 50s)..."
+    if command -v curl >/dev/null 2>&1; then
+      rm -f "$CODE_DIR/get-pip.py" >/dev/null 2>&1 || true
+      run_timeout 30 curl -fsSL --connect-timeout 10 --max-time 25 https://raw.githubusercontent.com/pypa/get-pip/main/public/get-pip.py -o "$CODE_DIR/get-pip.py" </dev/null 2>/dev/null || \
+        run_timeout 30 curl -fsSL --connect-timeout 10 --max-time 25 https://bootstrap.pypa.io/get-pip.py -o "$CODE_DIR/get-pip.py" </dev/null 2>/dev/null || true
+      if [ -s "$CODE_DIR/get-pip.py" ]; then
+        printf '%s\n' "  Running get-pip.py to install pip inside the virtual environment..."
+        run_timeout 90 "$VENV_PY" "$CODE_DIR/get-pip.py" --timeout 30 </dev/null || \
+          printf 'WARN: get-pip.py could not download pip (check connection to pypi.org).\n' >&2
+      fi
+      rm -f "$CODE_DIR/get-pip.py" >/dev/null 2>&1 || true
     fi
   fi
-  "$VENV_PY" -m pip "$@"
+  run_timeout 600 "$VENV_PY" -m pip "$@" --timeout 30 --retries 2 --progress-bar off </dev/null
 }
 
-printf '%s\n' "  Installing Python packages with pip..."
-"$VENV_PY" -m pip install --upgrade pip -q >/dev/null 2>&1 || venv_pip install --upgrade pip -q >/dev/null 2>&1 || true
-if ! venv_pip install -q -r "$CODE_DIR/requirements.txt"; then
+printf '%s\n' "  Installing Python packages from PyPI (this normally takes 30-120s, progress is shown below)..."
+if ! venv_pip install -r "$CODE_DIR/requirements.txt"; then
+  printf 'WARN: First pip attempt failed. Trying one more time (any error lines will be shown below)...\n' >&2
   venv_pip install -r "$CODE_DIR/requirements.txt"
 fi
 
@@ -321,7 +452,7 @@ export PATH="$LOCAL_TOOLS_DIR/bin:$LOCAL_TOOLS_DIR/usr/bin:$LOCAL_TOOLS_DIR/usr/
 
 # True if binary exists and can actually be executed on this mount/OS.
 can_exec_bin() {
-  python3 - "$1" <<'PYEOF'
+  run_timeout 15 python3 - "$1" <<'PYEOF'
 import subprocess
 import sys
 
