@@ -695,7 +695,7 @@ async def _serve(host: str, port: int, token: str, allow_framing: bool = False) 
     await site.start()
 
     display_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
-    logger.info("پنل وب آماده است و روی %s:%s در حال شنود می‌باشد.", display_host, port)
+    logger.info("Web panel is running on %s:%s", display_host, port)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -737,7 +737,7 @@ def main() -> None:
     data_dir = cfg.db_dir_path()
     data_dir.mkdir(parents=True, exist_ok=True)
     if not args.no_index:
-        print("در حال بررسی آرشیوها و ساخت ایندکس دیتابیس محلی...", flush=True)
+        print("Checking archives and building local search index...", flush=True)
         if getattr(cfg, "auto_extract", False):
             try:
                 extract_data.extract_all(progress=lambda m: print(m, flush=True))
@@ -745,13 +745,13 @@ def main() -> None:
                 logger.warning("Auto-extract at startup failed: %s", exc)
         summary = dbsearch.rebuild(full=False)
         print(
-            f"ایندکس آماده است: {summary.get('total_rows', 0)} ردیف "
-            f"({summary.get('files_indexed', 0)} فایل ایندکس شد، {summary.get('files_skipped', 0)} رد شد).",
+            f"Index ready: {summary.get('total_rows', 0)} rows "
+            f"({summary.get('files_indexed', 0)} files indexed, {summary.get('files_skipped', 0)} unchanged).",
             flush=True,
         )
 
-    print(f"آدرس پنل: http://{host}:{port}/", flush=True)
-    print(f"رمز ورود به پنل (WEB_TOKEN): {token}", flush=True)
+    print(f"Web panel URL: http://{host}:{port}/", flush=True)
+    print(f"Web panel password (WEB_TOKEN): {token}", flush=True)
     try:
         asyncio.run(
             _serve(

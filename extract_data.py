@@ -280,7 +280,7 @@ def _move_extracted_into_bot(tmp_dir: Path, data_dir: Path) -> int:
                 shutil.move(str(src), str(dst))
                 moved += 1
             except OSError as exc:
-                logger.warning("انتقال فایل %s ناموفق بود: %s", fname, exc)
+                logger.warning("Could not move extracted file %s: %s", fname, exc)
     return moved
 
 
@@ -421,7 +421,7 @@ def _extract_7z(archive: Path, tmp_dir: Path, passwords: list[str | None]) -> st
                 names = z.getnames()
                 safe_names: list[str] = []
                 for n in names:
-                    # Directory entries end with '/' or have no file extension —
+                    # Directory entries end with '/' or have no file extension -
                     # passing clean file names in targets extracts them cleanly.
                     clean = _clean_member_name(n)
                     if clean is not None and not n.endswith(("/", "\\")):
@@ -458,7 +458,38 @@ def _extract_7z(archive: Path, tmp_dir: Path, passwords: list[str | None]) -> st
     return "password_required" if saw_password_error else "wrong_password"
 
 
+def _ensure_local_tool_paths() -> None:
+    """Make rootless tools unpacked into local tools dirs visible to shutil.which/rarfile."""
+    here = Path(__file__).resolve().parent
+    roots: list[Path] = []
+    env_tools = os.environ.get("NF_TOOLS_DIR", "").strip()
+    if env_tools:
+        roots.append(Path(env_tools).expanduser())
+    roots.append(here / "tools")
+
+    extras: list[Path] = []
+    for base in roots:
+        for sub in (base / "usr" / "local" / "bin", base / "usr" / "bin", base / "bin", base):
+            if sub not in extras:
+                extras.append(sub)
+
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for d in reversed(extras):
+        s = str(d)
+        if d.is_dir() and s not in parts:
+            parts.insert(0, s)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+    # rarfile caches its chosen backend in CURRENT_SETUP; refresh it so newly added
+    # local `unrar`/`unar` binaries are picked up immediately in the same process.
+    try:
+        rarfile.tool_setup(force=True)
+    except Exception:
+        pass
+
+
 def _which_7z() -> str | None:
+    _ensure_local_tool_paths()
     for cand in ("7z", "7zz", "7za"):
         p = shutil.which(cand)
         if p:
@@ -484,7 +515,7 @@ def _extract_with_7z_cli(archive: Path, tmp_dir: Path, passwords: list[str | Non
             last_rc = r.returncode
         except (subprocess.SubprocessError, OSError) as exc:
             shutil.rmtree(stage, ignore_errors=True)
-            logger.warning("اجرای 7z برای %s خطا داد: %s", archive.name, exc)
+            logger.warning("7z command failed for %s: %s", archive.name, exc)
             return "error"
         if last_rc == 0:
             _move_within_staging(stage, tmp_dir)
@@ -506,6 +537,7 @@ def _extract_rar(
     Streams file contents ourselves through ``rf.open`` so symlinks or symlinked
     directory entries can never escape ``tmp_dir``.
     """
+    _ensure_local_tool_paths()
     saw_pw_error = False
     saw_plain_pw_error = False
     for pw in (passwords or [None]):
@@ -528,7 +560,7 @@ def _extract_rar(
                         with rf.open(info) as src_f, open(dst, "wb") as out_f:
                             shutil.copyfileobj(src_f, out_f, length=CHUNK_SIZE)
                     except (rarfile.BadSymLinkError, IsADirectoryError):
-                        # Symlink/hardlink guard — never write non-regular entries.
+                        # Symlink/hardlink guard - never write non-regular entries.
                         if dst.exists() and dst.is_file():
                             try:
                                 dst.unlink()
@@ -553,8 +585,12 @@ def _extract_rar(
                 saw_plain_pw_error = True
                 continue
             raise RuntimeError(f"rar archive corrupt: {exc}") from exc
-        except rarfile.RarCannotExec:
+        except rarfile.RarCannotExec as exc:
             shutil.rmtree(stage, ignore_errors=True)
+            # If only a password-less backend (like bsdtar) is active, skip non-None
+            # password candidates so unencrypted archives still get a chance.
+            if pw is not None and "does not support passwords" in str(exc).lower():
+                continue
             # Fallback to direct 7z CLI if rarfile found no configured backend.
             cli = _extract_with_7z_cli(archive, tmp_dir, passwords)
             if cli != "tool_missing":
@@ -639,7 +675,7 @@ def _tar_members_to_tmp(tf: tarfile.TarFile, tmp_dir: Path) -> None:
             with src, open(target, "wb") as out_f:
                 shutil.copyfileobj(src, out_f, length=CHUNK_SIZE)
         except OSError as exc:
-            logger.warning("خواندن عضو %s از آرشیو ناموفق بود: %s", m.name, exc)
+            logger.warning("Could not read member %s from tar archive: %s", m.name, exc)
 
 
 def _extract_single_compressed(archive: Path, tmp_dir: Path, kind: str) -> str:
@@ -737,36 +773,36 @@ def _extract_one(
 
         if code == "ok":
             count = _move_extracted_into_bot(tmp_dir, data_dir)
-            return ("ok", count, f"{count} فایل در پوشهٔ داده استخراج شد.")
+            return ("ok", count, f"Extracted {count} file(s) into data folder.")
         if code == "password_required":
             return (
                 code,
                 0,
-                "آرشیو رمز دارد؛ رمز آن را در ARCHIVE_PASSWORD (یا فهرست ARCHIVE_PASSWORDS) در فایل .env بگذارید.",
+                "Password required. Set ARCHIVE_PASSWORD (or ARCHIVE_PASSWORDS list) in .env.",
             )
         if code == "wrong_password":
-            return (code, 0, "رمز وارد شده برای این آرشیو درست نیست (رمز درست را در .env بگذارید).")
+            return (code, 0, "Wrong password. Put the correct password in .env (ARCHIVE_PASSWORD).")
         if code == "missing_volume":
             return (
                 code,
                 0,
-                "همهٔ قسمت‌های آرشیو کنار هم نیستند (مثلاً فایل part2 یا .r00 هم در همین پوشه باشد و آرشیو از part1 باز شود).",
+                "Missing archive volume. Keep all parts (.part1.rar, .part2.rar / .r00...) in the same folder.",
             )
         if code == "tool_missing":
             return (
                 code,
                 0,
-                "ابزار استخراج RAR روی سرور پیدا نشد؛ دستور sudo apt install unrar (یا unrar-free) یا اجرای اسکریپت install.sh.",
+                "RAR extractor not found. Install unrar or 7z (e.g. 'sudo apt install unrar p7zip-full') or run install.sh.",
             )
         if code == "unsupported":
-            return (code, 0, "فرمت فشرده‌سازی این فایل پشتیبانی نمی‌شود.")
-        return (code, 0, "استخراج این آرشیو انجام نشد.")
+            return (code, 0, "Unsupported compression format.")
+        return (code, 0, "Extraction did not complete.")
     except Exception as exc:
         logger.info("Extract failed for %s: %s: %s", archive.name, type(exc).__name__, exc)
         msg = str(exc) or type(exc).__name__
         if len(msg) > 140:
             msg = msg[:140]
-        return ("error", 0, f"خطا در باز کردن آرشیو: {msg}")
+        return ("error", 0, f"Archive open/extract error: {msg}")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         # Remove empty .extract_tmp root quietly if nothing else is inside it.
@@ -798,6 +834,7 @@ def extract_all(
         else cfg.db_dir_path().resolve()
     )
     data_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_local_tool_paths()
     st_path = (
         Path(state_path).expanduser().resolve()
         if state_path is not None
@@ -833,14 +870,14 @@ def extract_all(
             and prev.get("mtime_ns") == mtime_ns
         ):
             skipped_count += 1
-            results.append({"archive": rel, "status": "skipped", "files": 0, "message": "قبلاً استخراج شده."})
+            results.append({"archive": rel, "status": "skipped", "files": 0, "message": "Already extracted."})
             continue
 
         try:
             size_mb = round(size / (1024 * 1024), 1)
         except Exception:
             size_mb = 0
-        _progress(progress, f"📦 استخراج آرشیو {rel} ({size_mb} MB)...")
+        _progress(progress, f"Extracting archive: {rel} ({size_mb} MB)...")
         code, files_count, msg = _extract_one(arch, data_dir, candidates)
         if code == "ok":
             extracted_count += 1
@@ -852,11 +889,11 @@ def extract_all(
                 "extracted_files": files_count,
                 "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-            _progress(progress, f"✅ {rel}: {files_count} فایل استخراج شد.")
+            _progress(progress, f"[OK] {rel}: {files_count} file(s) extracted.")
         else:
             failed_count += 1
             state_arch.pop(rel, None)
-            _progress(progress, f"⚠️ {rel}: {msg}")
+            _progress(progress, f"[WARN] {rel}: {msg}")
         results.append({"archive": rel, "status": code, "files": files_count, "message": msg})
         _write_state(st_path, state)
 
@@ -871,36 +908,36 @@ def extract_all(
     }
 
 
-def format_summary_fa(summary: dict[str, Any]) -> str:
+def format_summary(summary: dict[str, Any]) -> str:
     lines = [
-        "📦 گزارش استخراج آرشیوها",
-        f"• پوشهٔ داده: {summary.get('data_dir', '')}",
-        f"• آرشیوهای پیدا شده: {summary.get('archives_found', 0)}",
-        f"• استخراج‌شده در این اجرا: {summary.get('extracted', 0)} ({summary.get('files_extracted', 0)} فایل)",
-        f"• بدون تغییر / قبلاً استخراج‌شده: {summary.get('skipped', 0)}",
+        "Archive extraction summary",
+        f"- Data folder (DB_DIR): {summary.get('data_dir', '')}",
+        f"- Archives found:       {summary.get('archives_found', 0)}",
+        f"- Extracted now:        {summary.get('extracted', 0)} ({summary.get('files_extracted', 0)} files)",
+        f"- Already up to date:   {summary.get('skipped', 0)}",
     ]
     failed = summary.get("failed", 0)
     if failed:
-        lines.append(f"• خطا یا نیاز به رمز: {failed}")
-    for item in (summary.get("results") or [])[:15]:
+        lines.append(f"- Errors / need password: {failed}")
+    for item in (summary.get("results") or [])[:20]:
         if item.get("status") not in ("ok", "skipped"):
-            lines.append(f"  - {item.get('archive')}: {item.get('message')}")
+            lines.append(f"  * {item.get('archive')}: {item.get('message')}")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="استخراج همهٔ فایل‌های فشرده (zip, rar, 7z, tar...) در پوشهٔ دیتا و ساخت ایندکس"
+        description="Extract compressed archives (zip, rar, 7z, tar...) into DB_DIR and index data files."
     )
-    parser.add_argument("--dir", default=None, help="مسیر پوشهٔ داده/آرشیوها (پیش‌فرض: DB_DIR از .env)")
+    parser.add_argument("--dir", default=None, help="Data/archive folder (default: DB_DIR from .env)")
     parser.add_argument(
         "--password",
         action="append",
         default=[],
-        help="رمز آرشیو (برای چند رمز این گزینه را چند بار تکرار کنید)",
+        help="Archive password (repeat --password for multiple passwords)",
     )
-    parser.add_argument("--force", action="store_true", help="استخراج مجدد حتی آرشیوهای قبلاً استخراج‌شده")
-    parser.add_argument("--no-index", action="store_true", help="فقط استخراج کن و ایندکس را بازسازی نکن")
+    parser.add_argument("--force", action="store_true", help="Re-extract all archives, even previously extracted ones")
+    parser.add_argument("--no-index", action="store_true", help="Only extract, do not rebuild the search index")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
@@ -908,14 +945,14 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path(args.dir).expanduser().resolve() if args.dir else cfg.db_dir_path().resolve()
     passwords = [p for p in (args.password or []) if p] + list(cfg.archive_passwords or [])
     summary = extract_all(data_dir, passwords=passwords or None, force=bool(args.force), progress=print)
-    print(format_summary_fa(summary), flush=True)
+    print(format_summary(summary), flush=True)
 
     if not args.no_index:
-        print("در حال به‌روزرسانی ایندکس دیتابیس محلی...", flush=True)
+        print("Updating local database index...", flush=True)
         res = dbsearch.rebuild(full=bool(args.force))
         print(
-            f"ایندکس آماده: {res.get('total_rows', 0)} ردیف "
-            f"({res.get('files_indexed', 0)} فایل ایندکس شد، {res.get('files_skipped', 0)} بدون تغییر).",
+            f"Index ready: {res.get('total_rows', 0)} rows "
+            f"({res.get('files_indexed', 0)} files indexed, {res.get('files_skipped', 0)} unchanged).",
             flush=True,
         )
     return 0

@@ -131,7 +131,7 @@ class TelegramLookup:
             try:
                 self._client = self._build_client()
             except Exception as exc:
-                logger.warning("ساخت Telethon client ناموفق بود: %s", type(exc).__name__)
+                logger.warning("Failed to build Telethon client: %s", type(exc).__name__)
                 return False, "unavailable"
 
         client = self._client
@@ -144,7 +144,7 @@ class TelegramLookup:
             try:
                 await client.connect()
             except Exception as exc:
-                logger.warning("اتصال به تلگرام نشد: %s", type(exc).__name__)
+                logger.warning("Could not connect to Telegram: %s", type(exc).__name__)
                 await self._disconnect_client()
                 return False, "unavailable"
         self._connected = True
@@ -152,10 +152,10 @@ class TelegramLookup:
         try:
             authorized = bool(await client.is_user_authorized())
         except Exception as exc:
-            logger.warning("بررسی اعتبار session ناموفق بود: %s", type(exc).__name__)
+            logger.warning("Could not check session authorization: %s", type(exc).__name__)
             return False, "unavailable"
         if not authorized:
-            logger.warning("Session تلگرام ساخته شده است ولی احراز هویت نشده؛ python login.py را اجرا کنید.")
+            logger.warning("Telegram session exists but is not authorized; run python login.py.")
             await self._disconnect_client()
             return False, "session_unauthorized"
         return True, "ok"
@@ -179,12 +179,12 @@ class TelegramLookup:
         """Optional non-fatal check at startup."""
         pre = self._precheck()
         if pre is not None:
-            logger.info("چک تلگرام غیرفعال است (%s) — ربات بدون این بخش ادامه می‌دهد.", pre["status"])
+            logger.info("Telegram lookup is disabled (%s); bot continues without it.", pre["status"])
             return pre
         async with self._get_lock():
             ok, status_code = await self._ensure_connected()
             if ok:
-                logger.info("چک تلگرام فعال شد.")
+                logger.info("Telegram lookup is active.")
                 return _status_payload("ready", available=True)
             return _status_payload(status_code, available=False)
 
@@ -216,7 +216,7 @@ class TelegramLookup:
             await client(DeleteContactsRequest(id=ids))
             return True
         except Exception as exc:
-            logger.warning("پاک‌سازی مخاطب موقت از دفترچه ناموفق بود: %s", type(exc).__name__)
+            logger.warning("Failed to clean up temporary contact: %s", type(exc).__name__)
             return False
 
     async def find(self, phone: object) -> dict[str, Any]:
@@ -269,10 +269,10 @@ class TelegramLookup:
                 except PhoneNumberInvalidError:
                     return _status_payload("invalid_number", found=False, available=True)
                 except RPCError as exc:
-                    logger.warning("خطای Telegram RPC در بررسی شماره: %s", type(exc).__name__)
+                    logger.warning("Telegram RPC error during lookup: %s", type(exc).__name__)
                     return _status_payload("error", found=None, available=True, error=type(exc).__name__)
                 except Exception as exc:
-                    logger.warning("خطای غیرمنتظره در بررسی تلگرام: %s", type(exc).__name__)
+                    logger.warning("Unexpected Telegram lookup error: %s", type(exc).__name__)
                     return _status_payload("error", found=None, available=True, error=type(exc).__name__)
 
             if imported is None:
@@ -309,7 +309,7 @@ class TelegramLookup:
                     note="بر اساس نتیجهٔ ImportContacts یافت شد.",
                 )
             except Exception as exc:
-                logger.warning("پردازش نتیجهٔ کاربر تلگرام ناموفق بود: %s", type(exc).__name__)
+                logger.warning("Failed to process Telegram user result: %s", type(exc).__name__)
                 return _status_payload("error", found=None, available=True, error=type(exc).__name__)
             finally:
                 await self._cleanup_contacts(client, users)

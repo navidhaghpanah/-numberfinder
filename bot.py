@@ -380,7 +380,7 @@ async def full_report(phone: str) -> dict[str, Any]:
     if isinstance(info_res, Exception) or not isinstance(info_res, dict):
         info_res = phoneinfo.get_info(raw)
     if isinstance(db_res, Exception) or not isinstance(db_res, list):
-        logger.warning("خطا در جستجوی دیتابیس محلی: %s", db_res if isinstance(db_res, Exception) else type(db_res).__name__)
+        logger.warning("Local database search failed: %s", db_res if isinstance(db_res, Exception) else type(db_res).__name__)
         db_res = []
     if isinstance(tg_res, Exception):
         tg_res = {"status": "error", "available": True, "found": None}
@@ -519,7 +519,7 @@ async def send_full_report(message: Any, phone: str) -> dict[str, Any]:
         try:
             await message.answer_contact(**report["contact"])
         except Exception as exc:
-            logger.info("ارسال کارت مخاطب انجام نشد: %s", type(exc).__name__)
+            logger.info("Could not send contact card: %s", type(exc).__name__)
     return report
 
 
@@ -703,7 +703,7 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
             loop.call_soon_threadsafe(_schedule)
 
         try:
-            ex_sum = await asyncio.to_thread(_run_auto_extract, on_progress)
+            ex_sum = await asyncio.to_thread(_run_auto_extract)
             try:
                 summary = await asyncio.to_thread(
                     dbsearch.rebuild, full=full, progress=on_progress
@@ -740,7 +740,7 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
                     lines.append(f"• {_h(_short(err, 150))}")
             txt = "\n".join(lines)
         except Exception as exc:
-            logger.exception("بازسازی ایندکس ناموفق بود")
+            logger.exception("Index rebuild failed")
             txt = f"❌ ساخت ایندکس ناموفق بود: {_h(_short(str(exc), 200))}"
 
         if status_msg is not None and hasattr(status_msg, "edit_text"):
@@ -820,7 +820,7 @@ def _run_auto_extract(progress=None) -> dict | None:
         ex = extract_data.extract_all(progress=progress)
         if ex.get("extracted") or ex.get("failed"):
             logger.info(
-                "استخراج آرشیوها در %s: %s آرشیو استخراج شد (%s فایل)، %s خطا/نیاز به رمز.",
+                "Archive auto-extract in %s: %s archive(s) extracted (%s files), %s skipped/failed need password.",
                 ex.get("data_dir"),
                 ex.get("extracted", 0),
                 ex.get("files_extracted", 0),
@@ -828,7 +828,7 @@ def _run_auto_extract(progress=None) -> dict | None:
             )
         return ex
     except Exception as exc:
-        logger.warning("استخراج خودکار آرشیوها خطا داد (ادامه با ایندکس): %s", exc)
+        logger.warning("Auto-extract of archives failed (continuing with index): %s", exc)
         return None
 
 
@@ -836,28 +836,28 @@ async def _startup_tasks(bot: Bot) -> None:
     try:
         await bot.set_my_commands(BOT_COMMANDS)
     except Exception as exc:
-        logger.warning("ثبت لیست دستورات در تلگرام انجام نشد (ادامه می‌دهیم): %s", type(exc).__name__)
+        logger.warning("Could not register bot commands with Telegram (continuing): %s", type(exc).__name__)
 
     database.init_db()
-    logger.info("در حال بررسی آرشیوهای داخل %s و به‌روزرسانی ایندکس دیتابیس محلی ...", config.get_config().db_dir)
+    logger.info("Checking archives in %s and updating local database index...", config.get_config().db_dir)
     try:
         await asyncio.to_thread(_run_auto_extract)
         summary = await asyncio.to_thread(dbsearch.rebuild, full=False)
         logger.info(
-            "ایندکس آماده است: %s ردیف (%s فایل به‌روز، %s بدون تغییر).",
+            "Index ready: %s rows (%s updated, %s unchanged).",
             summary.get("total_rows", 0),
             summary.get("files_indexed", 0),
             summary.get("files_skipped", 0),
         )
     except Exception as exc:
-        logger.error("ساخت/به‌روزرسانی خودکار ایندکس هنگام شروع خطا داد: %s", exc)
+        logger.error("Startup archive extraction / index rebuild failed: %s", exc)
 
     try:
         await asyncio.wait_for(lookup.warmup(), timeout=25)
     except asyncio.TimeoutError:
-        logger.warning("اتصال اولیهٔ چک تلگرام در مهلت مقرر تمام نشد؛ ربات ادامه می‌دهد.")
+        logger.warning("Initial Telegram lookup warmup timed out; bot will continue.")
     except Exception as exc:
-        logger.warning("چک تلگرام فعال نشد: %s", type(exc).__name__)
+        logger.warning("Telegram lookup not activated: %s", type(exc).__name__)
 
 
 async def main() -> None:
@@ -868,7 +868,7 @@ async def main() -> None:
     bot = create_bot()
     try:
         await _startup_tasks(bot)
-        logger.info("ربات شروع به long-polling کرد.")
+        logger.info("Bot started polling for Telegram messages.")
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         try:
