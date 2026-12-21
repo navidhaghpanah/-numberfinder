@@ -656,7 +656,15 @@ async def cmd_stats(message: Message) -> None:
 async def cmd_dbstatus(message: Message) -> None:
     if not await _require_admin(message):
         return
-    st = await asyncio.to_thread(dbsearch.status)
+    try:
+        st = await asyncio.to_thread(dbsearch.status)
+    except Exception as exc:
+        logger.warning("dbstatus command failed: %s", type(exc).__name__)
+        await message.answer(
+            "⚠️ خواندن وضعیت ایندکس محلی با خطا مواجه شد. "
+            "لطفاً چند لحظهٔ دیگر دوباره دستور /dbstatus را بفرستید."
+        )
+        return
     ready = "✅ آماده" if st.get("ready") else "❌ ساخته نشده یا نیاز به بازسازی"
     last = _h(st.get("last_build") or "—")
     lines = [
@@ -708,8 +716,11 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
         throttle = {"last": 0.0}
         tlock = threading.Lock()
         pending_tasks: set[asyncio.Task] = set()
+        finished = False
 
         async def _safe_edit(txt: str) -> None:
+            if finished:
+                return
             if status_msg is not None and hasattr(status_msg, "edit_text"):
                 try:
                     await status_msg.edit_text(_h(txt)[:3500])
@@ -717,12 +728,16 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
                     pass
 
         def on_progress(txt: str) -> None:
+            if finished:
+                return
             now = time.monotonic()
             with tlock:
-                if now - throttle["last"] < 1.2 and not txt.startswith("پایان"):
+                if finished or (now - throttle["last"] < 1.2 and not txt.startswith("پایان")):
                     return
                 throttle["last"] = now
             def _schedule() -> None:
+                if finished:
+                    return
                 task = asyncio.create_task(_safe_edit(txt))
                 pending_tasks.add(task)
                 task.add_done_callback(pending_tasks.discard)
@@ -764,10 +779,26 @@ async def cmd_rebuild(message: Message, command: CommandObject | None = None) ->
                 lines.append(f"⚠️ {len(errs)} مورد خطا/هشدار:")
                 for err in list(errs)[:5]:
                     lines.append(f"• {_h(_short(err, 150))}")
+            try:
+                rows_n = int(total_rows or 0)
+            except Exception:
+                rows_n = 0
+            if rows_n == 0:
+                lines.extend([
+                    "",
+                    "⚠️ ایندکس فعلاً خالی است (0 ردیف). آرشیوهای .zip / .rar / .7z یا فایل‌های داده (.csv, .txt, .xlsx...) "
+                    "را در پوشهٔ دادهٔ زیر بگذارید و دوباره دستور /rebuild را بفرستید:",
+                    f"<code>{_h(str(config.get_config().db_dir_path()))}</code>",
+                ])
             txt = "\n".join(lines)
         except Exception as exc:
             logger.exception("Index rebuild failed")
             txt = f"❌ ساخت ایندکس ناموفق بود: {_h(_short(str(exc), 200))}"
+
+        # Prevent late progress callbacks from overwriting the final summary message.
+        finished = True
+        if pending_tasks:
+            await asyncio.gather(*list(pending_tasks), return_exceptions=True)
 
         if status_msg is not None and hasattr(status_msg, "edit_text"):
             try:
