@@ -16,6 +16,8 @@
 # - Works WITHOUT root too: if system package install is not permitted, it downloads
 #   a static portable 7zz tool (handles .rar, multi-part .part1.rar and .7z) into a
 #   working tools folder and finds it automatically.
+# - Interactive terminals are asked for BOT_TOKEN, ADMIN_IDS, allowed users and
+#   archive passwords during installation, then the bot starts automatically.
 # - All logs and messages are plain English (LTR, ASCII).
 
 set -euo pipefail
@@ -24,6 +26,7 @@ REPO_BRANCH="${REPO_BRANCH:-main}"
 REPO_TARBALL="${REPO_TARBALL:-https://codeload.github.com/navidhaghpanah/-numberfinder/tar.gz/refs/heads/${REPO_BRANCH}}"
 REPO_ARCHIVE_URL="https://github.com/navidhaghpanah/-numberfinder/archive/refs/heads/${REPO_BRANCH}.tar.gz"
 START_BOT="${START_BOT:-1}"
+NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 
 WANT_SERVICE=0
 TARGET_DIR_ARG=""
@@ -37,6 +40,10 @@ while [ $# -gt 0 ]; do
       ;;
     --no-start)
       START_BOT=0
+      shift
+      ;;
+    --non-interactive)
+      NON_INTERACTIVE=1
       shift
       ;;
     --dir)
@@ -56,8 +63,11 @@ while [ $# -gt 0 ]; do
       fi
       ;;
     -h|--help)
-      printf '%s\n' "Usage: bash install.sh [--dir /path/to/data] [--code-dir /path/for/program] [--service] [--no-start]"
-      printf '%s\n' "Data folder defaults to the current directory. All output is in English."
+      printf '%s\n' "Usage: bash install.sh [--dir /path/to/data] [--code-dir /path/for/program] [--service] [--no-start] [--non-interactive]"
+      printf '%s\n' "Data folder defaults to the current directory. All output and prompts are in English."
+      printf '%s\n' "Interactive terminals are asked for BOT_TOKEN, ADMIN_IDS, allowed users and archive passwords."
+      printf '%s\n' "Use --non-interactive (or NON_INTERACTIVE=1) to skip questions and use env vars / existing .env."
+      printf '%s\n' "Example: BOT_TOKEN=123456789:dummy_test_token_not_a_secret ADMIN_IDS=123456 bash install.sh --non-interactive"
       exit 0
       ;;
     *)
@@ -449,7 +459,7 @@ PYEOF
   fi
 fi
 
-printf '\n%s\n' "[3/5] Preparing configuration (.env)..."
+printf '\n%s\n' "[3/5] Preparing configuration (.env) and collecting your settings..."
 ENV_FILE="$CODE_DIR/.env"
 if [ ! -f "$ENV_FILE" ]; then
   cp "$CODE_DIR/.env.example" "$ENV_FILE"
@@ -465,45 +475,28 @@ env_path = Path(sys.argv[1])
 data_dir = sys.argv[2]
 code_dir = sys.argv[3]
 
-out = env_path.read_text(encoding="utf-8").splitlines()
-seen = set()
-result = []
+result = env_path.read_text(encoding="utf-8").splitlines()
 
 def set_key(key: str, value: str) -> None:
-    for i, line in enumerate(result):
-        s = line.strip()
-        if s.startswith(f"{key}=") or s.startswith(f"#{key}=") or s.startswith(f"# {key}="):
-            result[i] = f"{key}={value}"
-            seen.add(key)
-            return
-    result.append(f"{key}={value}")
-    seen.add(key)
+    global result
+    out = []
+    replaced = False
+    for line in result:
+        if line.strip().startswith(f"{key}="):
+            if not replaced:
+                out.append(f"{key}={value}")
+                replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.append(f"{key}={value}")
+    result = out
 
-for line in list(out):
-    s = line.strip()
-    if s.startswith("DB_DIR=") or s.startswith("#DB_DIR=") or s.startswith("# DB_DIR="):
-        set_key("DB_DIR", data_dir)
-    elif s.startswith("DB_INDEX=") or s.startswith("#DB_INDEX="):
-        set_key("DB_INDEX", str(Path(code_dir) / "localindex.db"))
-    elif s.startswith("BOT_DB=") or s.startswith("#BOT_DB="):
-        set_key("BOT_DB", str(Path(code_dir) / "bot.db"))
-    elif s.startswith("AUTO_EXTRACT=") or s.startswith("#AUTO_EXTRACT="):
-        set_key("AUTO_EXTRACT", "true")
-    elif s.startswith("NF_TOOLS_DIR="):
-        set_key("NF_TOOLS_DIR", str(Path(code_dir) / "tools"))
-    else:
-        result.append(line)
-
-if "DB_DIR" not in seen:
-    result.append(f"DB_DIR={data_dir}")
-if "DB_INDEX" not in seen:
-    result.append(f"DB_INDEX={code_dir}/localindex.db")
-if "BOT_DB" not in seen:
-    result.append(f"BOT_DB={code_dir}/bot.db")
-if "AUTO_EXTRACT" not in seen:
-    result.append("AUTO_EXTRACT=true")
-if "NF_TOOLS_DIR" not in seen:
-    result.append(f"NF_TOOLS_DIR={code_dir}/tools")
+set_key("DB_DIR", data_dir)
+set_key("DB_INDEX", str(Path(code_dir) / "localindex.db"))
+set_key("BOT_DB", str(Path(code_dir) / "bot.db"))
+set_key("AUTO_EXTRACT", "true")
+set_key("NF_TOOLS_DIR", str(Path(code_dir) / "tools"))
 
 for k in ("BOT_TOKEN", "ADMIN_IDS", "ALLOWED_USER_IDS", "ARCHIVE_PASSWORD", "ARCHIVE_PASSWORDS"):
     val = os.environ.get(k, "").strip()
@@ -517,13 +510,20 @@ read_env_val() {
   "$VENV_PY" - "$ENV_FILE" "$1" <<'PYEOF'
 import sys
 from pathlib import Path
+
 p, key = Path(sys.argv[1]), sys.argv[2]
-val = ""
-for line in p.read_text(encoding="utf-8").splitlines():
-    s = line.strip()
-    if s.startswith(f"{key}="):
-        val = s.split("=", 1)[1].strip()
-print(val)
+try:
+    from dotenv import dotenv_values
+
+    val = dotenv_values(str(p)).get(key)
+    print("" if val is None else val)
+except Exception:
+    val = ""
+    for line in p.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith(f"{key}="):
+            val = s.split("=", 1)[1].strip().strip("'\"")
+    print(val)
 PYEOF
 }
 
@@ -531,52 +531,208 @@ write_env_key() {
   "$VENV_PY" - "$ENV_FILE" "$1" "$2" <<'PYEOF'
 import sys
 from pathlib import Path
+
 p, key, val = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+def quote_env(v: str) -> str:
+    if not v:
+        return ""
+    if all(c.isalnum() or c in "_-.,:/+@" for c in v):
+        return v
+    esc = v.replace("\\", "\\\\").replace("'", "\\'")
+    return "'" + esc + "'"
+
 out = []
 replaced = False
 for l in p.read_text(encoding="utf-8").splitlines():
     s = l.strip()
-    if not replaced and (s.startswith(f"{key}=") or s.startswith(f"#{key}=") or s.startswith(f"# {key}=")):
-        out.append(f"{key}={val}")
-        replaced = True
+    if s.startswith(f"{key}="):
+        if not replaced:
+            out.append(f"{key}={quote_env(val)}")
+            replaced = True
     else:
         out.append(l)
 if not replaced:
-    out.append(f"{key}={val}")
+    out.append(f"{key}={quote_env(val)}")
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
 PYEOF
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+}
+
+clean_ids() {
+  "$VENV_PY" -c 'import re, sys; print(",".join(dict.fromkeys(re.findall(r"[0-9]+", sys.argv[1]))))' "$1"
+}
+
+clean_token_str() {
+  "$VENV_PY" -c '
+import re, sys
+s = sys.argv[1]
+s = re.sub(r"^(export\s+)?BOT_TOKEN\s*=\s*", "", s.strip(), flags=re.I)
+s = s.strip().strip("\x27\x22").strip()
+print(s)
+' "$1"
+}
+
+clean_pw_str() {
+  "$VENV_PY" -c '
+import sys
+s = sys.argv[1].strip()
+if len(s) >= 2 and s[0] == s[-1] and s[0] in ("\x27", "\x22"):
+    s = s[1:-1]
+print(s)
+' "$1"
 }
 
 CURRENT_TOKEN="$(read_env_val BOT_TOKEN)"
-if [ -z "$CURRENT_TOKEN" ] && bash -c ': </dev/tty' 2>/dev/null; then
-  printf '\n%s\n' "Interactive setup (press Enter to skip any question):"
-  printf 'BOT_TOKEN (from @BotFather, hidden input): ' >/dev/tty
-  IFS= read -rs INPUT_BOT_TOKEN </dev/tty || INPUT_BOT_TOKEN=""
-  printf '\n' >/dev/tty
-  INPUT_BOT_TOKEN="$(printf '%s' "${INPUT_BOT_TOKEN:-}" | tr -d '\r\n')"
-  if [ -n "$INPUT_BOT_TOKEN" ]; then
-    write_env_key BOT_TOKEN "$INPUT_BOT_TOKEN"
-    CURRENT_TOKEN="$INPUT_BOT_TOKEN"
-    unset INPUT_BOT_TOKEN
-  fi
+if [ "$NON_INTERACTIVE" -ne 1 ] && (test -t 0 </dev/tty) 2>/dev/null; then
+  printf '\n' > /dev/tty
+  printf '%s\n' "==================================================================" > /dev/tty
+  printf '%s\n' "  Interactive Setup - enter the info below and the bot starts itself" > /dev/tty
+  printf '%s\n' "  Please have these ready (open Telegram on your phone/desktop):" > /dev/tty
+  printf '%s\n' "   1. BOT_TOKEN: message @BotFather -> /mybots -> your bot -> API Token" > /dev/tty
+  printf '%s\n' "      (or /newbot to create a new bot)." > /dev/tty
+  printf '%s\n' "   2. Numeric Telegram ID: message @userinfobot -> Start -> it sends 'Id'." > /dev/tty
+  printf '%s\n' "  Press Enter to keep an existing value or accept the default." > /dev/tty
+  printf '%s\n' "  Tip: to paste in an SSH terminal use Ctrl+Shift+V or right-click." > /dev/tty
+  printf '%s\n' "==================================================================" > /dev/tty
 
-  printf 'ADMIN_IDS (numeric Telegram ID, e.g. from @userinfobot): ' >/dev/tty
-  IFS= read -r INPUT_ADMIN </dev/tty || INPUT_ADMIN=""
-  INPUT_ADMIN="$(printf '%s' "${INPUT_ADMIN:-}" | tr -d '\r\n')"
-  if [ -n "$INPUT_ADMIN" ]; then
-    write_env_key ADMIN_IDS "$INPUT_ADMIN"
-    unset INPUT_ADMIN
-  fi
+  # --- Question 1: BOT_TOKEN ---
+  for _attempt in 1 2 3; do
+    CUR_TOKEN="$(read_env_val BOT_TOKEN)"
+    printf '\n%s\n' "1) Telegram BOT_TOKEN (from @BotFather)" > /dev/tty
+    if [ -n "$CUR_TOKEN" ]; then
+      printf '   BOT_TOKEN is already set [hidden]. Press Enter to keep it, or paste a new one.\n' > /dev/tty
+      printf '   BOT_TOKEN (input hidden): ' > /dev/tty
+    else
+      printf '   Paste your token below (input is hidden while typing - this is normal).\n' > /dev/tty
+      printf '   BOT_TOKEN: ' > /dev/tty
+    fi
+    IFS= read -rs RAW_TOKEN </dev/tty || RAW_TOKEN=""
+    printf '\n' > /dev/tty
+    CLEAN_TOKEN="$(clean_token_str "${RAW_TOKEN:-}")"
+    RAW_TOKEN=""
+    LOWER_TOKEN="$(printf '%s' "$CLEAN_TOKEN" | tr '[:upper:]' '[:lower:]')"
+    if [ "$LOWER_TOKEN" = "skip" ]; then
+      CURRENT_TOKEN="$CUR_TOKEN"
+      break
+    fi
+    if [ -z "$CLEAN_TOKEN" ]; then
+      if [ -n "$CUR_TOKEN" ]; then
+        CURRENT_TOKEN="$CUR_TOKEN"
+        break
+      fi
+      printf '   BOT_TOKEN is needed to start the bot. Paste it now, or type "skip" to do it later.\n' > /dev/tty
+      continue
+    fi
+    if [[ "$CLEAN_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]]; then
+      write_env_key BOT_TOKEN "$CLEAN_TOKEN"
+      CURRENT_TOKEN="$CLEAN_TOKEN"
+      CLEAN_TOKEN=""
+      printf '  OK: BOT_TOKEN saved.\n'
+      break
+    fi
+    printf '  WARN: This does not look like a BotFather token (expected like 123456789:AA...). Try again.\n'
+  done
 
-  printf 'ARCHIVE_PASSWORD (optional, for password-protected archives; Enter to skip): ' >/dev/tty
-  IFS= read -r INPUT_ARC_PW </dev/tty || INPUT_ARC_PW=""
-  INPUT_ARC_PW="$(printf '%s' "${INPUT_ARC_PW:-}" | tr -d '\r\n')"
-  if [ -n "$INPUT_ARC_PW" ]; then
-    write_env_key ARCHIVE_PASSWORD "$INPUT_ARC_PW"
-    unset INPUT_ARC_PW
+  # --- Question 2: ADMIN_IDS ---
+  FINAL_ADMINS="$(read_env_val ADMIN_IDS)"
+  for _attempt in 1 2 3; do
+    printf '\n%s\n' "2) Your numeric Telegram ID (ADMIN_IDS)" > /dev/tty
+    printf '   Send a message to @userinfobot in Telegram; it replies with your numeric Id.\n' > /dev/tty
+    printf '   (Admins can use /rebuild, /stats and /dbstatus.)\n' > /dev/tty
+    if [ -n "$FINAL_ADMINS" ]; then
+      printf '   Current ADMIN_IDS: %s\n' "$FINAL_ADMINS" > /dev/tty
+      printf '   Enter ID(s) separated by commas, or press Enter to keep current: ' > /dev/tty
+    else
+      printf '   Enter your numeric ID (digits, e.g. 123456789; several separated by commas): ' > /dev/tty
+    fi
+    IFS= read -r RAW_ADMINS </dev/tty || RAW_ADMINS=""
+    if [ -z "${RAW_ADMINS//[[:space:]]/}" ]; then
+      RAW_ADMINS=""
+      break
+    fi
+    CLEAN_ADMINS="$(clean_ids "$RAW_ADMINS")"
+    RAW_ADMINS=""
+    if [ -n "$CLEAN_ADMINS" ]; then
+      write_env_key ADMIN_IDS "$CLEAN_ADMINS"
+      FINAL_ADMINS="$CLEAN_ADMINS"
+      printf '  OK: ADMIN_IDS saved (%s).\n' "$FINAL_ADMINS"
+      break
+    fi
+    printf '  WARN: Please type numbers (digits only) for Telegram ID(s).\n'
+  done
+
+  # --- Question 3: ALLOWED_USER_IDS (privacy) ---
+  CUR_ALLOWED="$(read_env_val ALLOWED_USER_IDS)"
+  printf '\n%s\n' "3) Who is allowed to search your database in private chat? (ALLOWED_USER_IDS)" > /dev/tty
+  if [ -n "$CUR_ALLOWED" ]; then
+    printf '   Current ALLOWED_USER_IDS: %s\n' "$CUR_ALLOWED" > /dev/tty
+    printf '   Press Enter to keep it, or type numeric IDs, or "ADMIN" (only admins), or "ALL" (everyone): ' > /dev/tty
+  elif [ -n "$FINAL_ADMINS" ]; then
+    printf '   Press Enter to allow ONLY your ADMIN_IDS (%s) [recommended].\n' "$FINAL_ADMINS" > /dev/tty
+    printf '   Or type numeric IDs (comma-separated), or "ALL" to allow everyone (private chat): ' > /dev/tty
+  else
+    printf '   Press Enter to keep current setting, or type numeric user IDs to allow: ' > /dev/tty
   fi
-  printf '\n' >/dev/tty
+  IFS= read -r RAW_ALLOWED </dev/tty || RAW_ALLOWED=""
+  LOWER_ALLOWED="$(printf '%s' "$RAW_ALLOWED" | tr '[:upper:]' '[:lower:]')"
+  if [ "$LOWER_ALLOWED" = "all" ] || [ "$RAW_ALLOWED" = "*" ]; then
+    write_env_key ALLOWED_USER_IDS ""
+    printf '  OK: ALLOWED_USER_IDS left empty - anyone messaging the bot in private can search (daily limit applies).\n'
+  elif [ "$LOWER_ALLOWED" = "admin" ]; then
+    if [ -n "$FINAL_ADMINS" ]; then
+      write_env_key ALLOWED_USER_IDS "$FINAL_ADMINS"
+      printf '  OK: Only ADMIN_IDS (%s) can search.\n' "$FINAL_ADMINS"
+    else
+      printf '  WARN: ADMIN_IDS is empty, so ALLOWED_USER_IDS was not changed.\n'
+    fi
+  elif [ -n "${RAW_ALLOWED//[[:space:]]/}" ]; then
+    CLEAN_ALLOWED="$(clean_ids "$RAW_ALLOWED")"
+    if [ -n "$CLEAN_ALLOWED" ]; then
+      write_env_key ALLOWED_USER_IDS "$CLEAN_ALLOWED"
+      printf '  OK: ALLOWED_USER_IDS set to: %s\n' "$CLEAN_ALLOWED"
+    fi
+  elif [ -z "$CUR_ALLOWED" ] && [ -n "$FINAL_ADMINS" ]; then
+    write_env_key ALLOWED_USER_IDS "$FINAL_ADMINS"
+    printf '  OK: ALLOWED_USER_IDS set to your ADMIN_IDS (%s) for privacy.\n' "$FINAL_ADMINS"
+  fi
+  RAW_ALLOWED=""
+
+  # --- Question 4: Archive passwords (optional) ---
+  CUR_PW="$(read_env_val ARCHIVE_PASSWORD)"
+  CUR_PWS="$(read_env_val ARCHIVE_PASSWORDS)"
+  printf '\n%s\n' "4) Archive passwords (optional - only for encrypted .zip / .rar / .7z)" > /dev/tty
+  if [ -n "$CUR_PW" ] || [ -n "$CUR_PWS" ]; then
+    printf '   Archive password(s) are already set in .env [hidden]. Press Enter to keep them, or enter new one(s).\n' > /dev/tty
+  fi
+  printf '   Enter ONE password, or SEVERAL separated by commas (e.g. pass1,pass2).\n' > /dev/tty
+  printf '   Press Enter to skip if your archives have no password (input hidden): ' > /dev/tty
+  IFS= read -rs RAW_ARC_PW </dev/tty || RAW_ARC_PW=""
+  printf '\n' > /dev/tty
+  CLEAN_ARC_PW="$(clean_pw_str "${RAW_ARC_PW:-}")"
+  RAW_ARC_PW=""
+  if [ -n "$CLEAN_ARC_PW" ]; then
+    if [[ "$CLEAN_ARC_PW" == *,* ]]; then
+      write_env_key ARCHIVE_PASSWORDS "$CLEAN_ARC_PW"
+      write_env_key ARCHIVE_PASSWORD ""
+      printf '  OK: Archive passwords saved (they will be tried in order on encrypted archives).\n'
+    else
+      write_env_key ARCHIVE_PASSWORD "$CLEAN_ARC_PW"
+      write_env_key ARCHIVE_PASSWORDS ""
+      printf '  OK: Archive password saved.\n'
+    fi
+  fi
+  CLEAN_ARC_PW=""
+
+  printf '\n%s\n' "  Settings saved to .env (no manual editing needed)." > /dev/tty
 fi
+
+CURRENT_TOKEN="$(read_env_val BOT_TOKEN)"
+FINAL_DB_TOKEN_OK="$([ -n "$CURRENT_TOKEN" ] && printf yes || printf no)"
+printf '%s\n' "  Configuration in $ENV_FILE:"
+printf '    BOT_TOKEN:     %s\n' "$([ "$FINAL_DB_TOKEN_OK" = yes ] && printf 'set (hidden)' || printf 'NOT set')"
+printf '    ADMIN_IDS:     %s\n' "$(A="$(read_env_val ADMIN_IDS)"; printf '%s' "${A:-not set}")"
+printf '    ALLOWED_USERS: %s\n' "$(A="$(read_env_val ALLOWED_USER_IDS)"; if [ -n "$A" ]; then printf '%s' "$A"; else printf 'everyone in private chat (quota applies)'; fi)"
 
 # Convenient launcher script for starting the bot later.
 cat > "$CODE_DIR/run_bot.sh" <<RUNEOF

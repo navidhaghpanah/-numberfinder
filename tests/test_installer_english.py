@@ -25,7 +25,7 @@ def _assert_english(text: str, context: str) -> None:
 
 
 def test_install_sh_and_extract_data_contain_no_persian_script() -> None:
-    for name in ("install.sh", "extract_data.py"):
+    for name in ("install.sh", "extract_data.py", ".env.example"):
         raw = (REPO_ROOT / name).read_text(encoding="utf-8")
         assert raw.isascii(), f"{name} should be plain ASCII so terminals never mangle LTR logs"
         assert "format_summary_fa" not in raw
@@ -41,6 +41,230 @@ def test_install_sh_and_extract_data_contain_no_persian_script() -> None:
 
 def test_install_sh_syntax() -> None:
     subprocess.run(["bash", "-n", str(REPO_ROOT / "install.sh")], check=True)
+
+
+def _write_fake_python3(fake_bin: Path, blocked_venv_dir: str | None) -> None:
+    """Put a python3 wrapper in fake_bin that handles venvs offline and no-ops pip."""
+    real_py = sys.executable  # Keep venv interpreter (has py7zr, pyzipper, etc.)
+    wrapper_src = f'''#!{real_py}
+import os, shutil, sys
+
+REAL = {real_py!r}
+BLOCKED = {blocked_venv_dir!r}
+
+def write_bin_script(path, body):
+    if os.path.lexists(path):
+        os.remove(path)
+    with open(path, "w") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "-m" and args[1] == "venv":
+    target = os.path.realpath(args[-1])
+    shutil.rmtree(target, ignore_errors=True)
+    os.makedirs(target, exist_ok=True)
+    binpy = os.path.join(target, "bin", "python")
+    if BLOCKED and target == BLOCKED:
+        # Simulate `python3 -m venv` succeeding while running .venv/bin/python fails (EPERM).
+        write_bin_script(binpy, '#!/bin/sh\\necho "Operation not permitted" >&2\\nexit 1\\n')
+        sys.exit(0)
+    os.system(f'{{REAL!r}} -m venv --without-pip ' + repr(target) + " >/dev/null 2>&1")
+    write_bin_script(
+        binpy,
+        '#!/bin/sh\\nif [ "$1" = "-m" ] && [ "$2" = "pip" ]; then exit 0; fi\\n'
+        + f'exec {{REAL!r}} "$@"\\n',
+    )
+    sys.exit(0)
+
+os.execv(REAL, [REAL] + args)
+'''
+    wrapper = fake_bin / "python3"
+    wrapper.write_text(wrapper_src, encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    # Stub unrar and sudo so tests never download tools or touch root/network.
+    fake_unrar = fake_bin / "unrar"
+    fake_unrar.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_unrar.chmod(0o755)
+    fake_sudo = fake_bin / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+
+
+def _write_offline_repo_tarball(tmp_path: Path, bot_py_text: str | None = None) -> Path:
+    import shutil
+
+    src_root = tmp_path / "tar_src" / "numberfinder-test"
+    src_root.mkdir(parents=True)
+    for py_file in REPO_ROOT.glob("*.py"):
+        shutil.copy2(py_file, src_root / py_file.name)
+    if bot_py_text is not None:
+        (src_root / "bot.py").write_text(bot_py_text, encoding="utf-8")
+    shutil.copy2(REPO_ROOT / ".env.example", src_root / ".env.example")
+    (src_root / "requirements.txt").write_text("", encoding="utf-8")
+    tarball = tmp_path / "repo_offline.tar.gz"
+    with tarfile.open(tarball, "w:gz") as tf:
+        tf.add(src_root, arcname="numberfinder-test")
+    return tarball
+
+
+def test_install_sh_interactive_prompts_collect_inputs_and_autostart(tmp_path: Path) -> None:
+    """Drive install.sh through a real pseudo-terminal (PTY) / controlling TTY.
+
+    Verifies that during installation the script asks for:
+      1) BOT_TOKEN (retries invalid input; strips BOT_TOKEN= and quotes),
+      2) ADMIN_IDS,
+      3) ALLOWED_USER_IDS (defaults to admin IDs for privacy on Enter),
+      4) Archive passwords (several comma-separated ones),
+    then extracts password-protected archives with that password into DATA_DIR
+    and automatically starts the bot without manual .env editing.
+    """
+    import errno
+    import fcntl
+    import pty
+    import select
+    import termios
+    import time
+
+    from dotenv import dotenv_values
+    import pyzipper
+
+    data_dir = tmp_path / "aws-bot"
+    data_dir.mkdir()
+
+    # Normal zip (unencrypted) + AES zip protected by password 'ZipSecret77'.
+    with zipfile.ZipFile(data_dir / "plain.zip", "w") as zf:
+        zf.writestr("p1.csv", "phone,name\n09121000001,PlainOne\n")
+    with pyzipper.AESZipFile(
+        str(data_dir / "secret.zip"), "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES
+    ) as zf:
+        zf.setpassword(b"ZipSecret77")
+        zf.writestr("p2.csv", "phone,name\n09121000002,SecretTwo\n")
+
+    tarball = _write_offline_repo_tarball(tmp_path, bot_py_text='print("BOT_STARTED_AUTOMATICALLY_OK", flush=True)\n')
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    _write_fake_python3(fake_bin, None)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = os.environ.copy()
+    for k in ("BOT_TOKEN", "ADMIN_IDS", "ALLOWED_USER_IDS", "ARCHIVE_PASSWORD", "ARCHIVE_PASSWORDS", "BOT_DIR", "CODE_DIR_OVERRIDE"):
+        env.pop(k, None)
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "REPO_TARBALL": str(tarball),
+        }
+    )
+
+    master_fd, slave_fd = pty.openpty()
+
+    def _make_ctty() -> None:
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    script_path = str(REPO_ROOT / "install.sh")
+    proc = subprocess.Popen(
+        ["bash", script_path, "--dir", str(data_dir)],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=str(data_dir),
+        env=env,
+        close_fds=True,
+        preexec_fn=_make_ctty,
+    )
+    os.close(slave_fd)
+
+    dummy_tok = "123456789:dummy_test_token_not_a_secret"
+    steps = [
+        ("BOT_TOKEN: ", "not-a-valid-token"),
+        ("BOT_TOKEN: ", f"  BOT_TOKEN='{dummy_tok}'  "),
+        ("2) Your numeric Telegram ID", "My telegram id is 555777888 thanks"),
+        ("3) Who is allowed to search", ""),  # Press Enter -> only ADMIN_IDS
+        ("4) Archive passwords", "WrongPw1,ZipSecret77"),
+    ]
+
+    transcript_parts: list[str] = []
+    cursor = 0
+    deadline = time.monotonic() + 45.0
+    try:
+        for marker, answer in steps:
+            while True:
+                full = "".join(transcript_parts)
+                idx = full.find(marker, cursor)
+                if idx >= 0:
+                    cursor = idx + len(marker)
+                    break
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"Timed out waiting for prompt {marker!r}.\nSo far:\n{full}"
+                r, _, _ = select.select([master_fd], [], [], min(1.0, remaining))
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        chunk = b""
+                    else:
+                        raise
+                assert chunk, f"Child ended before prompt {marker!r}.\nTranscript:\n{''.join(transcript_parts)}"
+                transcript_parts.append(chunk.decode("utf-8", errors="replace"))
+            # Small pause so read/read -s has started (echo disabled before sending).
+            time.sleep(0.2)
+            os.write(master_fd, answer.encode("utf-8") + b"\r")
+
+        # Drain until EOF / child exit.
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"Timed out waiting for install.sh to finish.\n{''.join(transcript_parts)}"
+            r, _, _ = select.select([master_fd], [], [], min(1.0, remaining))
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                    if not chunk:
+                        break
+                    transcript_parts.append(chunk.decode("utf-8", errors="replace"))
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+            elif proc.poll() is not None:
+                break
+        proc.wait(timeout=15)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    transcript = "".join(transcript_parts)
+    assert proc.returncode == 0, f"install.sh failed (rc={proc.returncode}):\n{transcript}"
+    _assert_english(transcript, "interactive install.sh transcript")
+
+    assert "WARN: This does not look like a BotFather token" in transcript
+    assert "BOT_STARTED_AUTOMATICALLY_OK" in transcript
+    # Secret token value itself should never be echoed on the terminal.
+    assert dummy_tok not in transcript
+
+    code_dir = data_dir / ".numberfinder"
+    env_vals = dotenv_values(str(code_dir / ".env"))
+    assert env_vals.get("BOT_TOKEN") == dummy_tok
+    assert env_vals.get("ADMIN_IDS") == "555777888"
+    assert env_vals.get("ALLOWED_USER_IDS") == "555777888"
+    assert env_vals.get("ARCHIVE_PASSWORDS") == "WrongPw1,ZipSecret77"
+    assert env_vals.get("DB_DIR") == str(data_dir.resolve())
+
+    # Archive password given at install time was used in the same install run.
+    assert (data_dir / "p1.csv").is_file()
+    assert (data_dir / "p2.csv").read_text(encoding="utf-8").strip().endswith("09121000002,SecretTwo")
+    assert (code_dir / "localindex.db").is_file()
 
 
 def test_install_sh_falls_back_when_data_folder_venv_fails(tmp_path: Path) -> None:
