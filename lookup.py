@@ -179,7 +179,12 @@ class TelegramLookup:
         """Optional non-fatal check at startup."""
         pre = self._precheck()
         if pre is not None:
-            logger.info("Telegram lookup is disabled (%s); bot continues without it.", pre["status"])
+            st_code = str(pre.get("status") or "disabled")
+            reason_en = {
+                "disabled": "API_ID/API_HASH not set in .env",
+                "no_session": "session file missing (run python login.py first)",
+            }.get(st_code, st_code)
+            logger.info("Telegram lookup is disabled (%s); bot continues without it.", reason_en)
             return pre
         async with self._get_lock():
             ok, status_code = await self._ensure_connected()

@@ -943,6 +943,9 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     cfg = config.get_config()
     data_dir = Path(args.dir).expanduser().resolve() if args.dir else cfg.db_dir_path().resolve()
+    if args.dir:
+        # Index exactly the folder passed via --dir (not a different DB_DIR from .env).
+        cfg.db_dir = str(data_dir)
     passwords = [p for p in (args.password or []) if p] + list(cfg.archive_passwords or [])
     summary = extract_all(data_dir, passwords=passwords or None, force=bool(args.force), progress=print)
     print(format_summary(summary), flush=True)
@@ -950,11 +953,26 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_index:
         print("Updating local database index...", flush=True)
         res = dbsearch.rebuild(full=bool(args.force))
+        total_rows = int(res.get("total_rows", 0) or 0)
         print(
-            f"Index ready: {res.get('total_rows', 0)} rows "
+            f"Index ready: {total_rows} rows "
             f"({res.get('files_indexed', 0)} files indexed, {res.get('files_skipped', 0)} unchanged).",
             flush=True,
         )
+        if total_rows == 0:
+            idx_dir = cfg.db_dir_path().resolve()
+            print("=" * 68, flush=True)
+            print("NOTE: Your local search database is EMPTY (0 rows indexed)!", flush=True)
+            print(f"The bot will search ONLY this folder (DB_DIR): {idx_dir}", flush=True)
+            print("No supported data files were found here. To make search work:", flush=True)
+            print("  1) Put your archives (.zip, .rar, .7z, .tar...) or extracted data files", flush=True)
+            print("     (.csv, .tsv, .txt, .jsonl, .xlsx, .sqlite, .db) into that DB_DIR folder", flush=True)
+            print("     (NOT inside hidden folders starting with a dot).", flush=True)
+            print("  2) In Telegram (from an admin account) send /rebuild, or run extract_data.py again.", flush=True)
+            print("  3) You can check DB_DIR and row count in Telegram with /dbstatus (admin only).", flush=True)
+            print("If your archives are in a different folder, either move/copy them into DB_DIR", flush=True)
+            print("or point the bot at them via --dir PATH here / DB_DIR=PATH in the app .env file.", flush=True)
+            print("=" * 68, flush=True)
     return 0
 
 
